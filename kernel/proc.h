@@ -24,6 +24,7 @@ struct cpu {
   struct context context;     // swtch() here to enter scheduler().
   int noff;                   // Depth of push_off() nesting.
   int intena;                 // Were interrupts enabled before push_off()?
+  int rr;                     // proc[] index picked last, for round robin
 };
 
 extern struct cpu cpus[NCPU];
@@ -81,6 +82,20 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// A file-backed memory region created by mmap().
+// Pages are read from the file on first touch.
+struct vma {
+  int used;
+  uint64 start;       // page-aligned first address
+  uint64 end;         // page-aligned, exclusive
+  int prot;           // PROT_READ | PROT_WRITE | PROT_EXEC
+  int flags;          // MAP_SHARED or MAP_PRIVATE
+  struct file *f;     // backing file, holds a reference
+  uint64 off;         // file offset that start maps to
+};
+
+#include "procinfo.h"
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -104,4 +119,18 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  uint64 stackbase;            // lowest address of the user stack
+
+  // mmap regions; private to the process.
+  struct vma vma[NVMA];
+  uint64 mmaptop;              // mmap regions are placed below this
+
+  // MLFQ scheduling state; p->lock must be held.
+  int level;                   // priority level, 0 is highest
+  int sliceused;               // ticks used at the current level
+  uint boostepoch;             // last boost this process has seen
+  uint64 runticks;
+  uint64 nsched;
+  uint64 created;
+  uint64 firstrun;
 };

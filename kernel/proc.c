@@ -20,6 +20,15 @@ static void freeproc(struct proc *p);
 
 extern char trampoline[]; // trampoline.S
 
+#define NOT_RUN ((uint64)-1)
+
+// Bumped by mlfq_boost(). A process whose boostepoch is behind
+// is moved back to the top level the next time it is looked at,
+// so the timer interrupt never has to take every p->lock.
+static uint boostepoch;
+
+static const int mlfq_slice[NMLFQ] = { MLFQ_SLICE0, MLFQ_SLICE1, MLFQ_SLICE2 };
+
 // helps ensure that wakeups of wait()ing
 // parents are not lost. helps obey the
 // memory model when using p->parent.
@@ -125,6 +134,17 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  // new processes start at the highest priority.
+  p->level = 0;
+  p->sliceused = 0;
+  p->boostepoch = __atomic_load_n(&boostepoch, __ATOMIC_RELAXED);
+  p->runticks = 0;
+  p->nsched = 0;
+  p->created = ticks;
+  p->firstrun = NOT_RUN;
+  p->mmaptop = TRAPFRAME;
+  memset(p->vma, 0, sizeof(p->vma));
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -168,6 +188,9 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->stackbase = 0;
+  p->mmaptop = 0;
+  memset(p->vma, 0, sizeof(p->vma));  // released by exit() or never set up
   p->state = UNUSED;
 }
 
@@ -264,9 +287,12 @@ growproc(int n)
 
   sz = p->sz;
   if(n > 0){
-    if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+    // Only move the break. Pages are allocated and zeroed on first
+    // touch by vmfault(), so programs that reserve a large heap
+    // only pay for what they use.
+    if(sz + n < sz || sz + n > p->mmaptop)
       return -1;
-    }
+    sz += n;
   } else if(n < 0){
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
@@ -288,13 +314,20 @@ fork(void)
     return -1;
   }
 
-  // Copy user memory from parent to child.
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+  // Share user memory with the child copy-on-write.
+  if(uvmcopy(p->pagetable, np->pagetable, 0, p->sz, 1) < 0){
     freeproc(np);
     release(&np->lock);
     return -1;
   }
   np->sz = p->sz;
+  np->stackbase = p->stackbase;
+
+  if(vma_fork(p, np) < 0){
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -350,6 +383,9 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // Write back shared mappings while the files are still open.
+  vma_release_all(p);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
@@ -434,10 +470,95 @@ wait(uint64 addr)
   }
 }
 
+// Multilevel feedback queue.
+//
+// Rules:
+//  1. A runnable process at a higher level always runs before one
+//     at a lower level; processes at the same level take turns.
+//  2. New processes start at level 0.
+//  3. A process that uses up its time slice at a level moves down
+//     one level. Time is charged across sleeps, so a process cannot
+//     stay on top by sleeping just before its slice runs out.
+//  4. Every MLFQ_BOOST ticks all processes go back to level 0, so
+//     CPU-bound processes are not starved and processes that turn
+//     interactive get their priority back.
+
+// Called from clockintr() on CPU 0.
+void
+mlfq_boost(void)
+{
+  __atomic_fetch_add(&boostepoch, 1, __ATOMIC_RELAXED);
+}
+
+// Apply any boost p has not seen yet. Returns 1 if p was boosted.
+// p->lock must be held.
+static int
+mlfq_catchup(struct proc *p)
+{
+  uint epoch = __atomic_load_n(&boostepoch, __ATOMIC_RELAXED);
+  if(p->boostepoch != epoch){
+    p->boostepoch = epoch;
+    p->level = 0;
+    p->sliceused = 0;
+    return 1;
+  }
+  return 0;
+}
+
+// Charge one timer tick to the running process p.
+// Returns 1 if p used up its slice and should give up the CPU.
+int
+mlfq_tick(struct proc *p)
+{
+  int expired = 0;
+
+  acquire(&p->lock);
+  p->runticks++;
+  if(mlfq_catchup(p)){
+    // boosted by this very tick: start a fresh slice at the top
+    // instead of charging the tick and demoting straight away.
+    release(&p->lock);
+    return 0;
+  }
+  if(++p->sliceused >= mlfq_slice[p->level]){
+    if(p->level < NMLFQ - 1)
+      p->level++;
+    p->sliceused = 0;
+    expired = 1;
+  }
+  release(&p->lock);
+  return expired;
+}
+
+// Find the next process to run: the first RUNNABLE process at the
+// highest non-empty level, scanning from just after the slot this
+// CPU picked last so that equal-priority processes rotate.
+// Returns with the chosen p->lock held, or 0 if nothing is runnable.
+static struct proc*
+mlfq_pick(struct cpu *c)
+{
+  for(int level = 0; level < NMLFQ; level++){
+    for(int i = 1; i <= NPROC; i++){
+      int idx = (c->rr + i) % NPROC;
+      struct proc *p = &proc[idx];
+      acquire(&p->lock);
+      if(p->state == RUNNABLE){
+        mlfq_catchup(p);
+        if(p->level == level){
+          c->rr = idx;
+          return p;
+        }
+      }
+      release(&p->lock);
+    }
+  }
+  return 0;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
-//  - choose a process to run.
+//  - choose a process to run with mlfq_pick().
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
@@ -448,6 +569,7 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
+  c->rr = NPROC - 1;
   for(;;){
     // The most recent process to run may have had interrupts
     // turned off; enable them to avoid a deadlock if all
@@ -457,29 +579,53 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
-      release(&p->lock);
-    }
-    if(found == 0) {
+    p = mlfq_pick(c);
+    if(p == 0){
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
+      continue;
     }
+
+    // Switch to chosen process.  It is the process's job
+    // to release its lock and then reacquire it
+    // before jumping back to us.
+    p->state = RUNNING;
+    p->nsched++;
+    if(p->firstrun == NOT_RUN)
+      p->firstrun = ticks;
+    c->proc = p;
+    swtch(&c->context, &p->context);
+
+    // Process is done running for now.
+    // It should have changed its p->state before coming back.
+    c->proc = 0;
+    release(&p->lock);
   }
+}
+
+// Copy scheduling statistics for pid to user address addr.
+int
+procinfo(int pid, uint64 addr)
+{
+  struct proc *p;
+  struct procinfo info;
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->pid == pid){
+      mlfq_catchup(p);
+      info.pid = p->pid;
+      info.level = p->level;
+      info.runticks = p->runticks;
+      info.nsched = p->nsched;
+      info.created = p->created;
+      info.firstrun = p->firstrun;
+      release(&p->lock);
+      return copyout(myproc()->pagetable, addr, (char*)&info, sizeof(info));
+    }
+    release(&p->lock);
+  }
+  return -1;
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -691,7 +837,7 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printf("%d %s %s", p->pid, state, p->name);
+    printf("%d %s %s L%d %ld", p->pid, state, p->name, p->level, p->runticks);
     printf("\n");
   }
 }
