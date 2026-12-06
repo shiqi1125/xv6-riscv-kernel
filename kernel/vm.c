@@ -5,6 +5,8 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
+#include "spinlock.h"
+#include "proc.h"
 
 /*
  * the kernel's page table.
@@ -172,8 +174,9 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
 }
 
 // Remove npages of mappings starting from va. va must be
-// page-aligned. The mappings must exist.
-// Optionally free the physical memory.
+// page-aligned. Pages that were never touched (lazy heap pages,
+// unfaulted mmap pages) have no mapping and are skipped.
+// Optionally drop a reference to the physical memory.
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
@@ -185,9 +188,9 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 
   for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
     if((pte = walk(pagetable, a, 0)) == 0)
-      panic("uvmunmap: walk");
+      continue;
     if((*pte & PTE_V) == 0)
-      panic("uvmunmap: not mapped");
+      continue;
     if(PTE_FLAGS(*pte) == PTE_V)
       panic("uvmunmap: not a leaf");
     if(do_free){
@@ -303,40 +306,144 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
+// Share the pages in [start, end) of a parent's page table with a
+// child's page table. Nothing is copied: each present page gets an
+// extra reference. If cow is set, writable pages become read-only
+// copy-on-write in both tables, and the first write from either
+// side takes a private copy (see cowfault). Pages that were never
+// faulted in stay unmapped in the child as well.
 // returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
+// drops any references taken on failure.
 int
-uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+uvmcopy(pagetable_t old, pagetable_t new, uint64 start, uint64 end, int cow)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
-  for(i = 0; i < sz; i += PGSIZE){
+  for(i = start; i < end; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      panic("uvmcopy: pte should exist");
+      continue;
     if((*pte & PTE_V) == 0)
-      panic("uvmcopy: page not present");
+      continue;
     pa = PTE2PA(*pte);
+    if(cow && (*pte & (PTE_W | PTE_COW))){
+      *pte = (*pte & ~PTE_W) | PTE_COW;
+    }
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+    krefinc((void*)pa);
+    if(mappages(new, i, PGSIZE, pa, flags) != 0){
+      kfree((void*)pa);
       goto err;
     }
   }
+  // the parent's PTEs changed; drop stale writable TLB entries.
+  if(cow)
+    sfence_vma();
   return 0;
 
  err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
+  uvmunmap(new, start, (i - start) / PGSIZE, 1);
   return -1;
+}
+
+// Resolve a write to a copy-on-write page.
+// If this page table holds the only reference, the page is simply
+// made writable again; otherwise the contents are copied into a
+// fresh page and the shared page loses one reference.
+// Returns 0 on success, -1 if out of memory.
+static int
+cowfault(pte_t *pte)
+{
+  uint64 pa = PTE2PA(*pte);
+  uint flags = (PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW;
+
+  if(krefcount((void*)pa) == 1){
+    *pte = PA2PTE(pa) | flags;
+    return 0;
+  }
+
+  char *mem = kalloc();
+  if(mem == 0)
+    return -1;
+  memmove(mem, (char*)pa, PGSIZE);
+  *pte = PA2PTE(mem) | flags;
+  kfree((void*)pa);
+  return 0;
+}
+
+// Handle a page fault at user virtual address va in p's page table.
+// Covers three cases:
+//  - write to a copy-on-write page: take a private copy;
+//  - first touch of a lazily grown heap page: map a zero page;
+//  - first touch of an mmap region: read the page from the file.
+// Returns 0 if the fault was resolved, -1 if the access is invalid.
+int
+vmfault(struct proc *p, uint64 va, int write)
+{
+  pte_t *pte;
+
+  if(va >= MAXVA)
+    return -1;
+  va = PGROUNDDOWN(va);
+
+  pte = walk(p->pagetable, va, 0);
+  if(pte && (*pte & PTE_V)){
+    // mapped already: only a COW write is legal here.
+    if((*pte & PTE_U) == 0)
+      return -1;              // guard page or kernel-only page
+    if(write && (*pte & PTE_COW))
+      return cowfault(pte);
+    if(write && (*pte & PTE_W) == 0)
+      return -1;
+    return 0;                 // raced with another fault; nothing to do
+  }
+
+  struct vma *v = vma_lookup(p, va);
+  if(v)
+    return mmapfault(p, v, va, write);
+
+  if(va >= p->sz)
+    return -1;
+  if(va < p->stackbase && va >= p->stackbase - PGSIZE)
+    return -1;                // stack guard page
+
+  char *mem = kalloc();
+  if(mem == 0)
+    return -1;
+  memset(mem, 0, PGSIZE);
+  if(mappages(p->pagetable, va, PGSIZE, (uint64)mem, PTE_R|PTE_W|PTE_U) != 0){
+    kfree(mem);
+    return -1;
+  }
+  return 0;
+}
+
+// Make sure the user page containing va is present (and writable if
+// write is set) in pagetable, faulting it in if necessary.
+// Returns the physical address of the page, or 0 on failure.
+static uint64
+uvmresolve(pagetable_t pagetable, uint64 va, int write)
+{
+  pte_t *pte;
+  struct proc *p = myproc();
+
+  if(va >= MAXVA)
+    return 0;
+
+  for(int tries = 0; tries < 2; tries++){
+    pte = walk(pagetable, va, 0);
+    if(pte && (*pte & PTE_V) && (*pte & PTE_U)){
+      if(!write || (*pte & PTE_W))
+        return PTE2PA(*pte);
+    }
+    // only the current process's own page table can be faulted in.
+    if(tries > 0 || p == 0 || pagetable != p->pagetable)
+      return 0;
+    if(vmfault(p, va, write) < 0)
+      return 0;
+  }
+  return 0;
 }
 
 // mark a PTE invalid for user access.
@@ -354,22 +461,20 @@ uvmclear(pagetable_t pagetable, uint64 va)
 
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
+// Faults in lazy pages and breaks copy-on-write sharing as needed.
 // Return 0 on success, -1 on error.
 int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
   uint64 n, va0, pa0;
-  pte_t *pte;
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
-    pte = walk(pagetable, va0, 0);
-    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 ||
-       (*pte & PTE_W) == 0)
+    pa0 = uvmresolve(pagetable, va0, 1);
+    if(pa0 == 0)
       return -1;
-    pa0 = PTE2PA(*pte);
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
@@ -392,7 +497,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 
   while(len > 0){
     va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
+    pa0 = uvmresolve(pagetable, va0, 0);
     if(pa0 == 0)
       return -1;
     n = PGSIZE - (srcva - va0);
@@ -419,7 +524,7 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 
   while(got_null == 0 && max > 0){
     va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
+    pa0 = uvmresolve(pagetable, va0, 0);
     if(pa0 == 0)
       return -1;
     n = PGSIZE - (srcva - va0);
