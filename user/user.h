@@ -1,4 +1,5 @@
 struct stat;
+struct procinfo;
 
 // system calls
 int fork(void);
@@ -22,6 +23,11 @@ int getpid(void);
 char* sbrk(int);
 int sleep(int);
 int uptime(void);
+void* mmap(void*, uint, int, int, int, int);
+int munmap(void*, uint);
+int getprocinfo(int, struct procinfo*);
+int lockstat(const char*, int);
+int freemem(void);
 
 // ulib.c
 int stat(const char*, struct stat*);

@@ -91,3 +91,38 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+// getprocinfo(pid, struct procinfo *info)
+uint64
+sys_getprocinfo(void)
+{
+  int pid;
+  uint64 addr;
+
+  argint(0, &pid);
+  argaddr(1, &addr);
+  if(pid == 0)
+    pid = myproc()->pid;
+  return procinfo(pid, addr);
+}
+
+// lockstat(prefix, reset): print contention counters of locks
+// whose name starts with prefix; returns the total spin count.
+uint64
+sys_lockstat(void)
+{
+  char prefix[32];
+  int reset;
+
+  if(argstr(0, prefix, sizeof(prefix)) < 0)
+    return -1;
+  argint(1, &reset);
+  return lockstat(prefix, reset);
+}
+
+// number of free physical pages.
+uint64
+sys_freemem(void)
+{
+  return kfreepages();
+}
