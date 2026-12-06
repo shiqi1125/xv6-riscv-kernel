@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cpus: [1, 3, 8]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install RISC-V toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu qemu-system-misc
+
+      - name: Build
+        run: make -j"$(nproc)" kernel/kernel fs.img
+
+      - name: Stress tests (${{ matrix.cpus }} harts)
+        run: python3 scripts/run_tests.py --cpus ${{ matrix.cpus }}
