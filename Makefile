@@ -25,6 +25,7 @@ OBJS = \
   $K/file.o \
   $K/pipe.o \
   $K/exec.o \
+  $K/mmap.o \
   $K/sysfile.o \
   $K/kernelvec.o \
   $K/plic.o \
@@ -139,6 +140,14 @@ UPROGS=\
 	$U/_grind\
 	$U/_wc\
 	$U/_zombie\
+	$U/_cowtest\
+	$U/_lazytest\
+	$U/_mmaptest\
+	$U/_schedtest\
+	$U/_kalloctest\
+	$U/_bcachetest\
+	$U/_racetest\
+	$U/_forkbench\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
@@ -170,6 +179,12 @@ QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 qemu: $K/kernel fs.img
 	$(QEMU) $(QEMUOPTS)
+
+# boot under QEMU and run the stress test suites.
+test: $K/kernel fs.img
+	python3 scripts/run_tests.py --cpus $(CPUS)
+
+.PHONY: test
 
 .gdbinit: .gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@
